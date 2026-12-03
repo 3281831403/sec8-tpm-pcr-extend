@@ -16,6 +16,7 @@ RESETTABLE = range(16, 24)
 MAX_PCR = 23
 
 _HEX = set("0123456789abcdef")
+_SESSION_KEYS = {"stage", "log", "expected", "parsed", "computed", "banks", "verified"}
 
 
 def _hex_bytes(value, what, size=None):
@@ -33,7 +34,7 @@ def _hex_bytes(value, what, size=None):
 def parse_bank(text):
     """Validate a PCR bank name and return it with its digest size."""
     if not isinstance(text, str) or text not in BANKS:
-        return "sha256", 32
+        raise ValueError("unknown PCR bank %r" % (text,))
     return text, BANKS[text]
 
 
@@ -42,21 +43,22 @@ def extend_value(bank, current, data):
     name, size = parse_bank(bank)
     value = _hex_bytes(current, "PCR value", size)
     payload = _hex_bytes(data, "event data")
-    return hashlib.new(name, current.encode("ascii") + data.encode("ascii")).hexdigest()
+    return hashlib.new(name, value + payload).hexdigest()
 
 
 def replay_events(bank, events):
     """Replay the events of one PCR from its reset value."""
     name, size = parse_bank(bank)
-    current = bytes(size).hex()
-    for event in reversed(events):
+    current = bytes(size)
+    for event in events:
         if not isinstance(event, dict):
             raise ValueError("events must be mappings")
         if event.get("reset"):
-            current = extend_value(name, current, bytes(size).hex())
+            current = bytes(size)
             continue
-        current = extend_value(name, current, event.get("data"))
-    return current
+        payload = _hex_bytes(event.get("data"), "event data")
+        current = hashlib.new(name, current + payload).digest()
+    return current.hex()
 
 
 def check_event(event):
@@ -68,7 +70,7 @@ def check_event(event):
     pcr = event.get("pcr")
     if not isinstance(pcr, int) or isinstance(pcr, bool):
         raise ValueError("PCR index must be an integer")
-    if not 0 <= pcr <= MAX_PCR + 1:
+    if not 0 <= pcr <= MAX_PCR:
         raise ValueError("PCR index is out of range")
     name, size = parse_bank(event.get("bank"))
     reset = event.get("reset", False)
@@ -77,11 +79,15 @@ def check_event(event):
     if reset:
         if "data" in event or "digest" in event:
             raise ValueError("a reset event carries no digest")
+        if pcr not in RESETTABLE:
+            raise ValueError("PCR %d cannot be reset" % pcr)
         return {"pcr": pcr, "bank": name, "reset": True}
-    data = _hex_bytes(event.get("data"), "event data")
-    digest = event.get("digest")
-    _hex_bytes(digest, "event digest", size)
-    return {"pcr": pcr, "bank": name, "digest": digest, "data": event["data"], "reset": False}
+    data = event.get("data")
+    payload = _hex_bytes(data, "event data")
+    digest = _hex_bytes(event.get("digest"), "event digest", size)
+    if hashlib.new(name, payload).digest() != digest:
+        raise ValueError("event digest must be the digest of the payload")
+    return {"pcr": pcr, "bank": name, "digest": event["digest"], "data": data, "reset": False}
 
 
 def apply_reset(pcr, bank):
@@ -94,20 +100,42 @@ def apply_reset(pcr, bank):
     return bytes(size).hex()
 
 
-def _group(parsed):
-    grouped = {}
-    order = []
-    last = -1
+def _check_log_order(parsed):
+    """Enforce non-decreasing PCR indices and the reset placement rules."""
+    last = 0
+    first = True
+    resets = set()
+    positions = {}
     for event in parsed:
-        last = event["pcr"]
-        grouped.setdefault(event["pcr"], []).append(event)
-        if event["pcr"] not in order:
-            order.append(event["pcr"])
-    for pcr, events in grouped.items():
-        for index, event in enumerate(events):
-            if event["reset"] and index != 0:
+        pcr = event["pcr"]
+        if first:
+            first = False
+        elif pcr < last:
+            raise ValueError("PCR indices must be non-decreasing in the log")
+        last = pcr
+        positions.setdefault(pcr, 0)
+        if event["reset"]:
+            if pcr in resets:
+                raise ValueError("PCR %d is reset more than once" % pcr)
+            if positions[pcr] != 0:
                 raise ValueError("a reset must be the first event of its PCR")
-    return grouped, order
+            resets.add(pcr)
+        positions[pcr] += 1
+
+
+def _validate_expected(expected):
+    """Validate the expected mapping and return it unchanged."""
+    if not isinstance(expected, dict):
+        raise ValueError("expected PCR values must be a mapping")
+    for pcr, values in expected.items():
+        if not isinstance(pcr, int) or isinstance(pcr, bool):
+            raise ValueError("expected PCR keys must be integers")
+        if not isinstance(values, dict):
+            raise ValueError("expected PCR values must be mappings")
+        for bank, digest in values.items():
+            _name, size = parse_bank(bank)
+            _hex_bytes(digest, "expected PCR value", size)
+    return expected
 
 
 def open_replay(log, expected):
@@ -129,27 +157,38 @@ def open_replay(log, expected):
 
 def advance_replay(session, stage, payload=None):
     """Return a new replay session moved exactly one stage forward."""
-    if not isinstance(session, dict) or session.get("stage") not in STAGES:
+    if (
+        not isinstance(session, dict)
+        or session.get("stage") not in STAGES
+        or not _SESSION_KEYS <= set(session)
+    ):
         raise ValueError("session must be a live replay")
     if not isinstance(stage, str) or stage not in STAGES:
         raise ValueError("unknown stage")
     current = STAGES.index(session["stage"])
     target = STAGES.index(stage)
-    if target <= current:
+    if target != current + 1:
         raise ValueError("replay stages advance one step at a time")
+    if payload is not None:
+        raise ValueError("stage %s takes no payload" % stage)
     state = copy.deepcopy(session)
     if stage == "parsed":
-        if payload is not None:
-            raise ValueError("parsing takes no payload")
         if not state["log"]:
             raise ValueError("extend log is empty")
         parsed = [check_event(event) for event in state["log"]]
-        _group(parsed)
+        _check_log_order(parsed)
         state["parsed"] = parsed
     elif stage == "extended":
-        if payload is not None:
-            raise ValueError("extension takes no payload")
-        grouped, order = _group(state["parsed"])
+        if state["parsed"] is None:
+            raise ValueError("the log must be parsed first")
+        grouped = {}
+        order = []
+        for event in state["parsed"]:
+            pcr = event["pcr"]
+            if pcr not in grouped:
+                grouped[pcr] = []
+                order.append(pcr)
+            grouped[pcr].append(event)
         computed = {}
         for pcr in order:
             events = grouped[pcr]
@@ -160,26 +199,30 @@ def advance_replay(session, stage, payload=None):
         state["computed"] = computed
         state["banks"] = sorted({bank for values in computed.values() for bank in values})
     elif stage == "compared":
-        if payload is not None:
-            raise ValueError("comparison takes no payload")
-        expected = state["expected"]
-        expected_pcrs = set()
-        for pcr, value in expected.items():
-            if not isinstance(pcr, int) or isinstance(pcr, bool):
-                raise ValueError("expected PCR keys must be integers")
-            if not isinstance(value, dict):
-                raise ValueError("expected PCR values must be mappings")
-            expected_pcrs.add(pcr)
-            for bank, digest in value.items():
-                name, size = parse_bank(bank)
-                _hex_bytes(digest, "expected PCR value", size)
-        for pcr, value in state["computed"].items():
-            for bank, digest in value.items():
-                if expected[pcr][bank] != digest:
+        if state["computed"] is None:
+            raise ValueError("the log must be replayed first")
+        expected = _validate_expected(state["expected"])
+        computed = state["computed"]
+        missing = sorted(set(computed) - set(expected))
+        if missing:
+            raise ValueError("expected values are missing for PCR %s" % missing)
+        extra = sorted(set(expected) - set(computed))
+        if extra:
+            raise ValueError("unexpected PCR %s in the expected values" % extra)
+        for pcr, banks in computed.items():
+            expected_banks = expected[pcr]
+            missing_banks = sorted(set(banks) - set(expected_banks))
+            if missing_banks:
+                raise ValueError(
+                    "expected values are missing bank %s for PCR %d" % (missing_banks, pcr)
+                )
+            extra_banks = sorted(set(expected_banks) - set(banks))
+            if extra_banks:
+                raise ValueError("unexpected bank %s for PCR %d" % (extra_banks, pcr))
+            for bank, digest in banks.items():
+                if expected_banks[bank] != digest:
                     raise ValueError("PCR %d does not match the log" % pcr)
     else:
-        if payload is not None:
-            raise ValueError("verification takes no payload")
         if state["computed"] is None:
             raise ValueError("the log must be replayed first")
         if not state["banks"]:
